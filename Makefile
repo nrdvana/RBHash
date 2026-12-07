@@ -49,4 +49,22 @@ test: $(B)/test/fuzz.c
 clean:
 	rm -rf $(B)
 
-.PHONY: all demo test clean
+.PHONY: all demo test bench perf-bench clean
+
+BENCH_MIN_BITS = 8
+# Benchmark against std::map and std::unordered_map (needs g++)
+bench: $(B)/bench/bench
+	$(B)/bench/bench
+$(B)/bench/bench: rbhash.cpppp bench/intmap.cpppp bench/bench.cpp
+	mkdir -p $(B)/bench
+	$(CPPPP) rbhash.cpppp -p min_bits=$(BENCH_MIN_BITS) -p max_bits=32 -p feature_print=0 -o public=$(B)/bench/rbhash.h -o $(B)/bench/rbhash.c
+	$(CPPPP) bench/intmap.cpppp -p min_bits=$(BENCH_MIN_BITS) -o public=$(B)/bench/intmap.h -o $(B)/bench/intmap.c
+	rm -f $(B)/bench/*.[ch].[0-9]*
+	$(CC) -std=c99 -Wall -Wextra -O2 -DNDEBUG -c -o $(B)/bench/rbhash.o $(B)/bench/rbhash.c
+	$(CC) -std=c99 -Wall -Wextra -O2 -DNDEBUG -c -o $(B)/bench/intmap.o $(B)/bench/intmap.c
+	g++ -std=c++17 -Wall -O2 -DNDEBUG -I$(B)/bench -o $@ bench/bench.cpp $(B)/bench/intmap.o $(B)/bench/rbhash.o
+
+# The same benchmark, counting cycles/instructions/misses per operation with hardware counters
+# (perf_event_open, as used by perf stat), pinned to one cpu
+perf-bench: $(B)/bench/bench
+	taskset -c 3 $(B)/bench/bench counters

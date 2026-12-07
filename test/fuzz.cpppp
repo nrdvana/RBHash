@@ -1,0 +1,402 @@
+=head1 DESCRIPTION
+
+Fuzz test for rbhash, and an example of a wrapper template: it instantiates rbhash.cpppp for
+its fragment methods and builds a set-of-int on top of the shared core.
+
+Run from the RBHash directory (see the 'test' target of the Makefile).  Every operation is
+followed by a full validation of the red/black invariants.
+
+=cut
+
+## param $rbhash_template = './rbhash.cpppp';
+## param $core_header = 'rbhash.h';
+## param $max_bits = 32;
+## my $rbhash= template($rbhash_template, core_header => $core_header, max_bits => $max_bits);
+## section PRIVATE_DECL;
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+## section PRIVATE;
+/* The set under test.  The table is its own allocation of exactly
+ * RBHASH_SIZEOF bytes so that a memory checker sees any access beyond it. */
+static int *keys;
+static void *rb;
+static size_t cap, nb, n;
+static const char *err;
+
+#define KEY_CMP(key, node_id) ((key) < keys[(node_id)-1]? -1 : (key) > keys[(node_id)-1]? 1 : 0)
+#define BUCKET(key) ((size_t)(key) % nb)
+
+/* ---- API variant 0: fragments with a three-way comparison inlined */
+
+static size_t set_find(int key) {
+   size_t node_id;
+   ${{ $rbhash->find_impl(
+      rbhash => 'rb', capacity => 'cap', bucket_idx => 'BUCKET(key)',
+      compare => 'KEY_CMP(key, node_id)',
+   ) }}
+   return node_id;
+}
+
+static size_t set_find_path(rbhash_path *path, int key) {
+   size_t node_id;
+   ${{ $rbhash->find_impl(
+      rbhash => 'rb', capacity => 'cap', bucket_idx => 'BUCKET(key)',
+      compare => [ 'int k= keys[node_id-1]', 'key < k? -1 : key > k' ],
+      path_ptr => 'path',
+   ) }}
+   return node_id;
+}
+
+static size_t set_insert(int key, size_t new_node) {
+   size_t node_id;
+   ${{ $rbhash->insert_impl(
+      rbhash => 'rb', capacity => 'cap', bucket_idx => 'BUCKET(key)',
+      compare => 'KEY_CMP(key, node_id)',
+      new_node_id => 'new_node',
+   ) }}
+   return node_id;
+}
+
+static size_t set_delete(int key) {
+   size_t found;
+   ${{ $rbhash->delete_impl(
+      rbhash => 'rb', capacity => 'cap', bucket_idx => 'BUCKET(key)',
+      node_id => 'found',
+      compare => 'KEY_CMP(key, found)',
+   ) }}
+   return found;
+}
+
+/* ---- API variant 1: the generic core with a comparison callback */
+
+static int key_cmp_cb(void *key_p, size_t node_id) {
+   int key= *(int*) key_p;
+   return KEY_CMP(key, node_id);
+}
+
+static size_t cb_find_path(rbhash_path_max *p, int key) {
+   RBHASH_PATH_INIT(*p, rb, cap, BUCKET(key));
+   return rbhash_find(&p->path, key_cmp_cb, &key);
+}
+
+static size_t cb_find(int key) {
+   rbhash_path_max p;
+   return cb_find_path(&p, key);
+}
+
+static size_t cb_insert(int key, size_t new_node) {
+   rbhash_path_max p;
+   size_t node_id= cb_find_path(&p, key);
+   return node_id? node_id : p.path.len? rbhash_insert(&p.path, new_node) : 0;
+}
+
+static size_t cb_delete(int key) {
+   rbhash_path_max p;
+   return cb_find_path(&p, key)? rbhash_delete(&p.path) : 0;
+}
+
+/* ---- Both variants again, using the smallest path type for the table,
+ * so that the max-height tests exercise the exact size of the path. */
+
+typedef size_t sized_insert_fn(int key, size_t new_node);
+typedef size_t sized_delete_fn(int key);
+## for my $bits (grep $_ <= $max_bits, 8, 16) {
+static size_t sized_insert_$bits(int key, size_t new_node) {
+   size_t node_id;
+   rbhash_path$bits p;
+   ${{ $rbhash->insert_impl(
+      rbhash => 'rb', capacity => 'cap', bucket_idx => 'BUCKET(key)',
+      compare => 'KEY_CMP(key, node_id)',
+      new_node_id => 'new_node', path_var => 'p',
+   ) }}
+   return node_id;
+}
+static size_t sized_delete_$bits(int key) {
+   size_t node_id;
+   rbhash_path$bits p;
+   ${{ $rbhash->delete_impl(
+      rbhash => 'rb', capacity => 'cap', bucket_idx => 'BUCKET(key)',
+      compare => 'KEY_CMP(key, node_id)', path_var => 'p',
+   ) }}
+   return node_id;
+}
+static size_t sized_cb_insert_$bits(int key, size_t new_node) {
+   rbhash_path$bits p;
+   size_t node_id;
+   RBHASH_PATH_INIT(p, rb, cap, BUCKET(key));
+   node_id= rbhash_find(&p.path, key_cmp_cb, &key);
+   return node_id? node_id : p.path.len? rbhash_insert(&p.path, new_node) : 0;
+}
+static size_t sized_cb_delete_$bits(int key) {
+   rbhash_path$bits p;
+   RBHASH_PATH_INIT(p, rb, cap, BUCKET(key));
+   return rbhash_find(&p.path, key_cmp_cb, &key)? rbhash_delete(&p.path) : 0;
+}
+## }
+
+/* ---- validation */
+
+static size_t W(size_t i) {
+   switch (RBHASH_SIZEOF_WORD(cap)) {
+   case 1: return ((uint8_t*)rb)[i];
+   case 2: return ((uint16_t*)rb)[i];
+   case 4: return ((uint32_t*)rb)[i];
+   default: return (size_t) ((uint64_t*)rb)[i];
+   }
+}
+static void setW(size_t i, size_t v) {
+   switch (RBHASH_SIZEOF_WORD(cap)) {
+   case 1: ((uint8_t*)rb)[i]= (uint8_t) v; break;
+   case 2: ((uint16_t*)rb)[i]= (uint16_t) v; break;
+   case 4: ((uint32_t*)rb)[i]= (uint32_t) v; break;
+   default: ((uint64_t*)rb)[i]= v;
+   }
+}
+
+/* returns black height or -1 */
+static int check(size_t ref, int parent_red, long lo, long hi, size_t bucket, size_t *count, int depth, int *maxdepth) {
+   size_t v= W(ref), node= v>>1; int red= v&1, l, r; long key;
+   if (!v) return 0;
+   if (v == 1) { err= "red sentinel"; return -1; }
+   if (node > n) { err= "node id beyond count"; return -1; }
+   if (depth > 130) { err= "cycle/too deep"; return -1; }
+   if (depth > *maxdepth) *maxdepth= depth;
+   if (red && parent_red) { err= "red-red"; return -1; }
+   key= keys[node-1];
+   if (key <= lo || key >= hi) { err= "BST order"; return -1; }
+   if (BUCKET(key) != bucket) { err= "wrong bucket"; return -1; }
+   ++*count;
+   l= check(node<<1, red, lo, key, bucket, count, depth+1, maxdepth); if (l < 0) return -1;
+   r= check((node<<1)|1, red, key, hi, bucket, count, depth+1, maxdepth); if (r < 0) return -1;
+   if (l != r) { err= "black height mismatch"; return -1; }
+   return l + !red;
+}
+static int validate(int *maxdepth_out) {
+   size_t b, i, count= 0; int maxdepth= 0;
+   err= NULL;
+   for (b= 0; b < nb; b++) {
+      size_t ref= RBHASH_TABLE_WORD_OFS(cap) + b;
+      if (W(ref) & 1) { err= "red root"; return 0; }
+      if (check(ref, 0, -1, 1L<<40, b, &count, 1, &maxdepth) < 0) return 0;
+   }
+   if (count != n) { err= "node count mismatch"; return 0; }
+   if (W(0) || W(1)) { err= "sentinel modified"; return 0; }
+   /* checking every unused node is too slow for large tables */
+   for (i= n+1; i <= cap && i <= n+200; i++)
+      if (W(i<<1) || W((i<<1)|1)) { err= "unused node not zeroed"; return 0; }
+   if (maxdepth_out) *maxdepth_out= maxdepth;
+   return 1;
+}
+
+/* Walk every bucket forward and backward with seek/step and verify the
+ * order and count of what it visits. */
+static int validate_iteration(void) {
+   size_t b, count= 0, node; int dir;
+   for (dir= 0; dir < 2; dir++) {
+      count= 0;
+      for (b= 0; b < nb; b++) {
+         rbhash_path_max p;
+         long prev= dir? 1L<<40 : -1;
+         if (!W(RBHASH_TABLE_WORD_OFS(cap) + b)) continue;
+         RBHASH_PATH_INIT(p, rb, cap, b);
+         for (node= rbhash_seek(&p.path, dir); node; node= rbhash_step(&p.path, dir? -1 : 1)) {
+            if (dir? keys[node-1] >= prev : keys[node-1] <= prev) { err= "iteration out of order"; return 0; }
+            if ((W(p.path.refs[p.path.len-1]) >> 1) != node) { err= "iteration path does not end at node"; return 0; }
+            prev= keys[node-1];
+            if (++count > n) { err= "iteration does not terminate"; return 0; }
+         }
+         if (p.path.len) { err= "path still valid after end of iteration"; return 0; }
+      }
+      if (count != n) { err= "iteration count mismatch"; return 0; }
+   }
+   /* step by 2 lands on every other node */
+   for (b= 0; b < nb; b++) {
+      rbhash_path_max p, q;
+      if (!W(RBHASH_TABLE_WORD_OFS(cap) + b)) continue;
+      RBHASH_PATH_INIT(p, rb, cap, b);
+      RBHASH_PATH_INIT(q, rb, cap, b);
+      rbhash_seek(&p.path, 0);
+      rbhash_seek(&q.path, 0);
+      while (1) {
+         size_t a= rbhash_step(&p.path, 2), c= rbhash_step(&q.path, 1);
+         if (c) c= rbhash_step(&q.path, 1);
+         if (a != c) { err= "step(2) differs from two step(1)"; return 0; }
+         if (!a) break;
+      }
+      break; /* one bucket is enough */
+   }
+   return 1;
+}
+
+static void setup(size_t capacity, size_t buckets) {
+   free(keys); free(rb);
+   keys= (int*) calloc(capacity, sizeof(int));
+   rb= calloc(1, RBHASH_SIZEOF(capacity, buckets));
+   if (!keys || !rb) { perror("calloc"); abort(); }
+   cap= capacity; nb= buckets; n= 0;
+}
+
+static uint32_t rng_state;
+static uint32_t rng(void) {
+   rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
+   return rng_state;
+}
+
+#define FAIL(...) do { \
+   printf("    cap=%ld buckets=%ld seed=%u op=%d n=%ld api=%d: ", (long)cap, (long)nb, seed, op, (long)n, api); \
+   printf(__VA_ARGS__); printf("\n"); return 0; } while (0)
+
+static int fuzz(size_t capacity, size_t buckets, int ops, unsigned seed, int keyrange, int api) {
+   int op, maxd= 0, d;
+   setup(capacity, buckets); rng_state= seed * 2654435761u + 1;
+   for (op= 0; op < ops; op++) {
+      int do_insert= n == 0 || (n < cap && (rng() % 100) < (op < ops/2? 65u : 45u));
+      if (do_insert) {
+         int key= rng() % keyrange; size_t got;
+         keys[n]= key;
+         got= api? cb_insert(key, n+1) : set_insert(key, n+1);
+         if (!got) FAIL("insert returned 0");
+         if (got == n+1) n++;
+         else if (keys[got-1] != key) FAIL("insert returned wrong existing node");
+      } else {
+         size_t i= rng() % n, got; int key= keys[i];
+         got= api? cb_delete(key) : set_delete(key);
+         if (got != i+1) FAIL("delete returned %ld expected %ld", (long)got, (long)i+1);
+         if (i+1 != n) {
+            /* compact the array: move the last element into the gap */
+            rbhash_path_max p; size_t g2;
+            keys[i]= keys[n-1];
+            if (api) g2= cb_find_path(&p, keys[i]);
+            else { p.path.lim= RBHASH_PATH_LIM(p); g2= set_find_path(&p.path, keys[i]); }
+            if (g2 != n) FAIL("find_path of last returned %ld expected %ld", (long)g2, (long)n);
+            g2= rbhash_swap(&p.path, i+1);
+            if (g2 != n) FAIL("swap returned %ld expected %ld", (long)g2, (long)n);
+            if ((W(p.path.refs[p.path.len-1]) >> 1) != i+1) FAIL("path does not end at new node after swap");
+         }
+         n--;
+      }
+      if (!validate(&d)) FAIL("INVALID after %s: %s", do_insert? "insert":"delete", err);
+      if (d > maxd) maxd= d;
+      if (op % 16 == 0) {
+         size_t i;
+         /* every key must be findable, and absent keys must not be */
+         for (i= 0; i < n && i < 500; i++)
+            if ((api? cb_find(keys[i]) : set_find(keys[i])) != i+1) FAIL("find failed");
+         if ((api? cb_find(keyrange + 7) : set_find(keyrange + 7)) != 0) FAIL("found a key that is not there");
+      }
+      if (op % 64 == 0 && !validate_iteration()) FAIL("%s", err);
+   }
+   return 1;
+}
+
+/* Build the minimum-node tree of maximum height directly, to test the path length limit */
+static size_t next_node;
+static size_t build_black(int bh) { /* complete all-black tree */
+   size_t me, l, r; if (!bh) return 0;
+   l= build_black(bh-1); me= ++next_node; r= build_black(bh-1);
+   setW(me<<1, l<<1); setW((me<<1)|1, r<<1); return me;
+}
+static size_t build_tall(int k) { /* black root, height 2k; tall side to the right */
+   size_t root, red, a, b, c;
+   a= build_black(k-1); root= ++next_node;
+   if (k == 1) { red= ++next_node; setW(root<<1, a<<1); setW((root<<1)|1, (red<<1)|1); return root; }
+   b= build_black(k-1); red= ++next_node; c= build_tall(k-1);
+   setW(root<<1, a<<1); setW((root<<1)|1, (red<<1)|1); setW(red<<1, b<<1); setW((red<<1)|1, c<<1);
+   return root;
+}
+static void assign_keys(size_t node, int *key) {
+   if (!node) return;
+   assign_keys(W(node<<1)>>1, key); keys[node-1]= (*key += 10); assign_keys(W((node<<1)|1)>>1, key);
+}
+
+/* A table filled to MAX_ELEMENTS with a single tree of the maximum height.
+ * Then insert below the deepest leaf, which needs the longest possible path,
+ * and delete the root, which needs to descend the tallest possible tree. */
+static int test_max_height(size_t capacity, int k, int max_height, sized_insert_fn *ins, sized_delete_fn *del) {
+   int key= 0, d= 0; size_t root, got;
+   setup(capacity, 1); next_node= 0; root= build_tall(k); n= next_node;
+   setW(RBHASH_TABLE_WORD_OFS(cap), root<<1); assign_keys(root, &key);
+   if (!validate(&d)) { printf("    hand-built tree is invalid: %s\n", err); return 0; }
+   if (n + 1 != cap || d != max_height) {
+      printf("    hand-built tree has %ld nodes, height %d; expected %ld, %d\n", (long)n, d, (long)cap-1, max_height);
+      return 0;
+   }
+   keys[n]= key + 5;
+   got= ins(key + 5, n+1);
+   if (got != n+1) { printf("    insert below the deepest leaf returned %ld\n", (long)got); return 0; }
+   n++;
+   if (!validate(&d)) { printf("    invalid after deepest insert: %s\n", err); return 0; }
+   if (!validate_iteration()) { printf("    %s\n", err); return 0; }
+   /* delete everything, always choosing the current root */
+   while (n) {
+      size_t r= W(RBHASH_TABLE_WORD_OFS(cap)) >> 1;
+      got= del(keys[r-1]);
+      if (got != r) { printf("    delete of root returned %ld expected %ld\n", (long)got, (long)r); return 0; }
+      if (r != n) {
+         rbhash_path_max p;
+         keys[r-1]= keys[n-1];
+         if (cb_find_path(&p, keys[r-1]) != n || rbhash_swap(&p.path, r) != n) { printf("    swap failed\n"); return 0; }
+      }
+      n--;
+      if (!validate(&d)) { printf("    invalid after root delete: %s\n", err); return 0; }
+   }
+   return 1;
+}
+
+static int test_max_capacity_of_buffer(void) {
+   size_t buf, b, item;
+   for (item= 0; item <= 8; item += 4)
+      for (b= 1; b <= 300; b += 23)
+         for (buf= 0; buf < 300000; buf += (buf < 2000? 1 : 997)) {
+            size_t c= rbhash_max_capacity_of_buffer(buf, b, item);
+            if (c && c * item + RBHASH_SIZEOF(c, b) > buf) {
+               printf("    max_capacity_of_buffer(%ld,%ld,%ld)=%ld does not fit\n", (long)buf, (long)b, (long)item, (long)c);
+               return 0;
+            }
+            if ((c+1) * item + RBHASH_SIZEOF(c+1, b) <= buf) {
+               printf("    max_capacity_of_buffer(%ld,%ld,%ld)=%ld is not the maximum\n", (long)buf, (long)b, (long)item, (long)c);
+               return 0;
+            }
+         }
+   return 1;
+}
+
+int main(int argc, char **argv) {
+   /* 100..127 with many buckets put bucket refs beyond 8 bits;
+    * 32700+ puts every bucket ref beyond 16 bits. */
+   static const size_t caps[]= { 1, 2, 15, 100, 111, 112, 120, 127, 128, 300, 2000, 32700, 32767, 32768, 40000 };
+   static const size_t bks[]=  { 1, 7, 16, 32, 64, 255 };
+   unsigned ci, bi, seed; int total_fail= 0, api, quick= argc > 1 && !strcmp(argv[1], "quick");
+   for (ci= 0; ci < sizeof(caps)/sizeof(*caps); ci++) for (bi= 0; bi < sizeof(bks)/sizeof(*bks); bi++) {
+      int fails= 0, big= caps[ci] > 2000, runs= quick? 2 : big? 4 : 30, ops= big? 3000 : 4000;
+      if (RBHASH_SIZEOF_WORD(caps[ci]) * 8 > $max_bits) continue;
+      for (api= 0; api < 2; api++)
+         for (seed= 1; seed <= (unsigned)runs && fails < 2; seed++)
+            /* keep the keys dense enough for collisions and duplicate inserts */
+            if (!fuzz(caps[ci], bks[bi], ops, seed, bks[bi] == 1? 100000 : (int)(caps[ci] < 3000? caps[ci]*bks[bi]/2+50 : bks[bi]*40), api))
+               fails++;
+      printf("%s cap=%-5ld buckets=%-3ld first_bucket_ref=%ld\n", fails? "FAIL":"ok  ", (long)caps[ci], (long)bks[bi], (long)RBHASH_TABLE_WORD_OFS(caps[ci]));
+      total_fail += !!fails;
+   }
+   for (api= 0; api < 2; api++) {
+      int ok= test_max_height(RBHASH_MAX_ELEMENTS_8, 6, RBHASH_MAX_TREE_HEIGHT_8, api? sized_cb_insert_8 : sized_insert_8, api? sized_cb_delete_8 : sized_delete_8);
+      printf("%s max-height tree, 8 bit, api=%d\n", ok? "ok  ":"FAIL", api);
+      total_fail += !ok;
+## if ($max_bits >= 16) {
+      ok= test_max_height(RBHASH_MAX_ELEMENTS_16, 14, RBHASH_MAX_TREE_HEIGHT_16, api? sized_cb_insert_16 : sized_insert_16, api? sized_cb_delete_16 : sized_delete_16);
+      printf("%s max-height tree, 16 bit, api=%d\n", ok? "ok  ":"FAIL", api);
+      total_fail += !ok;
+## }
+   }
+   {
+      int ok= test_max_capacity_of_buffer();
+      printf("%s max_capacity_of_buffer\n", ok? "ok  ":"FAIL");
+      total_fail += !ok;
+   }
+   free(keys); free(rb);
+   printf(total_fail? "FAILED\n" : "all passed\n");
+   return total_fail? 1 : 0;
+}

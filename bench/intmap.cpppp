@@ -1,0 +1,169 @@
+=head1 DESCRIPTION
+
+A map of int => int built on rbhash, for bench/bench.cpp.  Elements live in dense
+arrays; delete moves the last element into the gap and renumbers its node with rbhash_swap.
+Each function exists twice: 'im_' with the comparison inlined by the rbhash template, and
+'imcb_' using the generic rbhash_find with a comparison callback.
+
+=cut
+
+## param $min_bits = 8;   # must match the separately generated core
+## my $rbhash= template('./rbhash.cpppp', core_header => 'rbhash.h', min_bits => $min_bits, max_bits => 32);
+## section PUBLIC;
+#include <stddef.h>
+typedef struct intmap {
+   int *keys, *vals;
+   void *rb;
+   size_t cap, n;
+   unsigned shift; /* 32 - log2(n_buckets) */
+} intmap;
+extern int    intmap_init(intmap *m, size_t capacity, unsigned log2_buckets);
+extern void   intmap_free(intmap *m);
+extern size_t intmap_bytes(const intmap *m);
+## for my $pfx (qw( im imcb )) {
+extern int  ${pfx}_insert(intmap *m, int key, int val);  /* 1 = inserted, 0 = existed */
+extern int *${pfx}_find(intmap *m, int key);
+extern int  ${pfx}_delete(intmap *m, int key);           /* 1 = deleted, 0 = not found */
+## }
+
+/* Experiment: a read-only copy of the tree with each node's key and value
+ * stored beside its two child words, to measure what the separate key array
+ * costs a lookup.  Words are always 32-bit here.  Index is the node_id. */
+typedef struct intmap_inode { unsigned child[2]; int key, val; } intmap_inode;
+extern intmap_inode *intmap_interleave(const intmap *m);
+extern int *imi_find(const intmap *m, intmap_inode *nodes, int key);
+
+## section PRIVATE_DECL;
+#include <stdlib.h>
+#include <stdint.h>
+#include "intmap.h"
+
+/* Fibonacci hash; with shift == 32 (one bucket) the 64-bit shift gives 0 */
+#define BUCKET(m, key) ((size_t)(((uint64_t)((uint32_t)(key) * 2654435769u)) >> (m)->shift))
+/* A branch-free form, ((key) > k) - ((key) < k), cuts branch mispredictions per
+ * lookup from ~5 to ~1 but is only ~10% faster below 10K elements and slower
+ * above 100K, where speculating past the branch prefetches the next level. */
+#define KEY_CMP(m, key, node_id) ((key) < (m)->keys[(node_id)-1]? -1 : (key) > (m)->keys[(node_id)-1])
+
+## section PRIVATE;
+int intmap_init(intmap *m, size_t capacity, unsigned log2_buckets) {
+   m->keys= (int*) malloc(capacity * sizeof(int));
+   m->vals= (int*) malloc(capacity * sizeof(int));
+   m->rb= calloc(1, RBHASH_SIZEOF(capacity, (size_t)1 << log2_buckets));
+   m->cap= capacity; m->n= 0; m->shift= 32 - log2_buckets;
+   return m->keys && m->vals && m->rb;
+}
+void intmap_free(intmap *m) { free(m->keys); free(m->vals); free(m->rb); }
+size_t intmap_bytes(const intmap *m) {
+   return m->cap * 2 * sizeof(int) + RBHASH_SIZEOF(m->cap, (size_t)1 << (32 - m->shift));
+}
+
+static int key_cmp_cb(void *ctx, size_t node_id) {
+   intmap *m= (intmap*) ((void**)ctx)[0];
+   int key= *(int*) ((void**)ctx)[1];
+   return KEY_CMP(m, key, node_id);
+}
+
+## my %common= (rbhash => 'm->rb', capacity => 'm->cap', bucket_idx => 'BUCKET(m, key)',
+##    compare => 'KEY_CMP(m, key, node_id)');
+static size_t table_word(const intmap *m, size_t i) {
+   switch (RBHASH_SIZEOF_WORD(m->cap)) {
+   case 1: return ((uint8_t*) m->rb)[i];
+   case 2: return ((uint16_t*) m->rb)[i];
+   default: return ((uint32_t*) m->rb)[i];
+   }
+}
+intmap_inode *intmap_interleave(const intmap *m) {
+   size_t i;
+   intmap_inode *nodes= (intmap_inode*) malloc((m->cap + 1) * sizeof(intmap_inode));
+   if (!nodes) return NULL;
+   nodes[0].child[0]= nodes[0].child[1]= 0; nodes[0].key= nodes[0].val= 0;
+   for (i= 1; i <= m->cap; i++) {
+      nodes[i].child[0]= (unsigned) table_word(m, i << 1);
+      nodes[i].child[1]= (unsigned) table_word(m, (i << 1) | 1);
+      nodes[i].key= i <= m->n? m->keys[i-1] : 0;
+      nodes[i].val= i <= m->n? m->vals[i-1] : 0;
+   }
+   return nodes;
+}
+/* The same loop the rbhash template generates for find, on the other layout */
+int *imi_find(const intmap *m, intmap_inode *nodes, int key) {
+   size_t node_id= table_word(m, RBHASH_TABLE_WORD_OFS(m->cap) + BUCKET(m, key)) >> 1, i= 0;
+   int cmp;
+   while (node_id) {
+      if (!(cmp= (key < nodes[node_id].key? -1 : key > nodes[node_id].key)))
+         break;
+      ++i;
+#if !RBHASH_RUN_WITH_SCISSORS
+      if (i >= RBHASH_MAX_TREE_HEIGHT_32 + 1) return NULL;
+#endif
+      node_id= nodes[node_id].child[cmp > 0] >> 1;
+   }
+   return node_id? &nodes[node_id].val : NULL;
+}
+
+## for my $cb (0, 1) {
+##   my $pfx= $cb? 'imcb' : 'im';
+int ${pfx}_insert(intmap *m, int key, int val) {
+   size_t node_id;
+##   if ($cb) {
+   void *ctx[2]= { m, &key };
+   rbhash_path_max p;
+   RBHASH_PATH_INIT(p, m->rb, m->cap, BUCKET(m, key));
+   node_id= rbhash_find(&p.path, key_cmp_cb, ctx);
+   if (!node_id) node_id= rbhash_insert(&p.path, m->n + 1);
+##   } else {
+   ${{ $rbhash->insert_impl(%common, new_node_id => 'm->n + 1') }}
+##   }
+   if (node_id != m->n + 1) return 0;
+   m->keys[m->n]= key;
+   m->vals[m->n]= val;
+   m->n++;
+   return 1;
+}
+
+int *${pfx}_find(intmap *m, int key) {
+   size_t node_id;
+##   if ($cb) {
+   void *ctx[2]= { m, &key };
+   rbhash_path_max p;
+   RBHASH_PATH_INIT(p, m->rb, m->cap, BUCKET(m, key));
+   node_id= rbhash_find(&p.path, key_cmp_cb, ctx);
+##   } else {
+   ${{ $rbhash->find_impl(%common) }}
+##   }
+   return node_id? &m->vals[node_id-1] : NULL;
+}
+
+int ${pfx}_delete(intmap *m, int key) {
+   size_t node_id, last= m->n;
+   rbhash_path_max p;
+##   if ($cb) {
+   void *ctx[2]= { m, &key };
+   RBHASH_PATH_INIT(p, m->rb, m->cap, BUCKET(m, key));
+   node_id= rbhash_find(&p.path, key_cmp_cb, ctx)? rbhash_delete(&p.path) : 0;
+##   } else {
+   ${{ $rbhash->delete_impl(%common, path_var => 'p') }}
+##   }
+   if (!node_id) return 0;
+   if (node_id != last) {
+      /* keep the arrays dense: move the last element into the gap */
+      key= m->keys[node_id-1]= m->keys[last-1];
+      m->vals[node_id-1]= m->vals[last-1];
+##   if ($cb) {
+      RBHASH_PATH_INIT(p, m->rb, m->cap, BUCKET(m, key));
+      rbhash_find(&p.path, key_cmp_cb, ctx);
+      rbhash_swap(&p.path, node_id);
+##   } else {
+      {
+         size_t moved;
+         ${{ $rbhash->find_impl(%common, node_id => 'moved', compare => 'KEY_CMP(m, key, moved)', path_var => 'p') }}
+         if (moved) rbhash_swap(&p.path, node_id);
+      }
+##   }
+   }
+   m->n--;
+   return 1;
+}
+
+## }
