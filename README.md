@@ -69,14 +69,16 @@ allocate these extra bytes at the same time as you reallocate the array of user 
     ...
     // Add an element to your array
     array[i]= some_value;
-    rbhash_insert(
+    rbhash_path_max path;
+    RBHASH_PATH_INIT(path,
       array + N,                 // pointer to the extra bytes
-      N,                         // Describe the dimensions
-      i + 1,                     // Node ID which will be inserted
-      calc_hash(some_value) % B, // bucket idx for this new node
-      compare_fn,                // Callback that compares nodes
-      compare_data               // Data parameter for the callback
+      N,                         // capacity, which also selects the word size
+      calc_hash(some_value) % B  // bucket idx for this new node
     );
+    // Walk the tree of that bucket using a callback that compares nodes
+    if (!rbhash_find(&path.path, compare_fn, compare_data))
+      // Not found, and the path ends where it belongs.  Insert Node ID i+1.
+      rbhash_insert(&path.path, i + 1);
 
 The insertion above just changes a few integers in the extra data on the end of the array.
 It never allocates things.  It runs somewhere between `O(1)` and `O(log N)` time depending on
@@ -129,11 +131,40 @@ to `rbhash.h` and `rbhash.c` with the parameters of your choosing:
      --section-out public=rbhash.h \
      -o rbhash.c
 
-(coming soon) You will also be able to create type-safe wrappers with the tree
-comparison function inlined, such as would be done by `std::map`.
+Requires the CodeGen::Cpppp 0.005_900 pre-release or later, for nested templates.
+
+### Type-specific wrappers
+
+The generated `rbhash.c` knows nothing about your keys; `rbhash_find` takes a comparison
+callback.  To get the comparison inlined (as `std::map` would), write your container as its
+own cpppp template, and ask the rbhash template for the body of the search:
+
+    ## my $rbhash= template("rbhash.cpppp", core_header => "rbhash.h");
+    my_element* my_container_find(my_container *c, const char *key) {
+       size_t node_id;
+       ${{ $rbhash->find_impl(
+          rbhash     => "c->rbhash",
+          capacity   => "c->capacity",
+          bucket_idx => "my_hash(key) % c->n_buckets",
+          compare    => "strcmp(key, c->elements[node_id-1].name)",
+       ) }}
+       return node_id? &c->elements[node_id-1] : NULL;
+    }
+
+`find_impl`, `insert_impl` and `delete_impl` each emit a block of statements into your
+function, and call the shared `rbhash_insert` / `rbhash_delete` for the rebalancing, so any
+number of containers can share one copy of the core.  See the documentation at the top of
+[rbhash.cpppp](/rbhash.cpppp), and [test/fuzz.cpppp](/test/fuzz.cpppp) for a complete example.
+
+### Testing
+
+    make test          # fuzz test under ASan/UBSan and several optimizer settings
+    make demo          # build/rbhash-demo, an interactive demo
 
 ### Parameters
 
+  * core_header:         When using the template only for its wrapper fragments,
+                         the name of the header of the separately generated core.
   * namespace:           This selects the prefix added to all symbols in the
                          library.  The default is 'rbhash'.
   * min_bits / max_bits: The library dynamically chooses integers to accommodate
@@ -141,7 +172,8 @@ comparison function inlined, such as would be done by `std::map`.
                          collections will seldom have fewer than 127 elements or
                          never exceed 2^31 elements, you can choose a narrower
                          range for min/max to reduce the number of conditional
-                         tests generated.
+                         tests generated.  max_bits may also be the name of a C
+                         macro, to choose at compile time.
   * feature_print:       Whether to include the `rbhash_print` function, which
                          prints the structure of a rbhash to a `FILE*` stream.
   * feature_demo:        Whether to generate a main() function that gives an
