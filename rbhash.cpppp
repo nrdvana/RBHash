@@ -1064,6 +1064,7 @@ Like C<path_var>, but an expression of type C<rbhash_path*>, whose C<lim> you ha
 ##    }
 ##    if (defined $P) {
    size_t $lim= $P.lim;
+   (void) $lim;
    $P.rbhash= $tbl;
    $P.len= 0;
 ##    }
@@ -1087,11 +1088,14 @@ Like C<path_var>, but an expression of type C<rbhash_path*>, whose C<lim> you ha
          if (!($cmp= ($cmp_expr)))
             break;
          $ref= ($node_id << 1) | ($cmp > 0);
-         if (++$i >= $depth_lim) { /* deeper than any valid tree */
+         ++$i;
+         #if !${NAMESPACE}_RUN_WITH_SCISSORS
+         if ($i >= $depth_lim) { /* deeper than any valid tree */
             $node_id= 0;
             $i= (size_t) -1;
             break;
          }
+         #endif
 ##       if (defined $P) {
          $P.refs[$i]= $ref;
 ##       }
